@@ -52,8 +52,27 @@ struct job_t {              /* The job struct */
     int jid;                /* job ID [1, 2, ...] */
     int state;              /* UNDEF, BG, FG, or ST */
     char cmdline[MAXLINE];  /* command line */
+    int term_sig;
 };
 struct job_t jobs[MAXJOBS]; /* The job list */
+
+#define MAXPROCS (MAXJOBS * MAXARGS)
+struct process_t {
+    pid_t pid;
+    pid_t pgid;
+    int active;
+    int stopped;
+};
+
+struct process_t processes[MAXPROCS];
+
+struct stage_t {
+    char *argv[MAXARGS];
+    char *input_file;
+    char *output_file;
+    int append;
+};
+
 /* End global variables */
 
 
@@ -89,6 +108,15 @@ void unix_error(char *msg);
 void app_error(char *msg);
 typedef void handler_t(int);
 handler_t *Signal(int signum, handler_t *handler);
+
+int is_op(const char *s);
+int parse_stages(char **tokens, struct stage_t *stages);
+struct process_t *getprocess(pid_t pid);
+int addprocess(pid_t pid, pid_t pgid);
+int count_active(pid_t pgid);
+int all_stopped(pid_t pgid);
+static size_t append_int(char *buf, size_t pos, int value);
+static void signal_job_message(int jid, pid_t pgid, const char *description, int sig);
 
 /*
  * main - The shell's main routine 
@@ -156,6 +184,8 @@ int main(int argc, char **argv)
 
     exit(0); /* control never reaches here */
 }
+
+
   
 /* 
  * eval - Evaluate the command line that the user has just typed in
@@ -181,92 +211,168 @@ int main(int argc, char **argv)
 */
 void eval(char *cmdline) 
 {
-    char *argv[MAXARGS];
+    char *tokens[MAXARGS];
+    struct stage_t stages[MAXARGS];
+
     int bg;
-    pid_t pid;
 
     sigset_t mask, prev;
 
-    char *input_file = NULL;
-    char *output_file = NULL;
 
-    int append = 0;
-    int argc = 0;
-    int write_idx = 0;
+    bg = parseline(cmdline, tokens);
+    if (bg < 0) return;
+    if (!tokens[0]) return;
 
-    bg = parseline(cmdline, argv);
+    int stagen = parse_stages(tokens, stages);
 
-    if (!argv[0]) return;
+    if (stagen < 0) return;
+    if (stagen == 1 && builtin_cmd(stages[0].argv)) return;
 
-    while (argv[argc]) argc++;
+    pid_t pgid = 0;
+    int prev_read = -1;
+    int pipefd[2] = {-1, -1};
 
-    for (int i = 0; i < argc; ++i) {
-        if (!strcmp(argv[i], "<")) {
-            if (i + 1 >= argc) { printf("Missing Input Filename\n"); return; }
-
-            input_file = argv[++i];
-        } else if (!(strcmp(argv[i], ">") && strcmp(argv[i], ">>"))) {
-            append = !strcmp(argv[i], ">>");
-
-            if (i + 1 >= argc) { printf("Missing Output Filename\n"); return; }
-            output_file = argv[++i];
-
-        } else { argv[write_idx++] = argv[i]; }
-    }
-
-    argv[write_idx] = NULL;
-
-    if (builtin_cmd(argv)) return;
+    int pipest[2] = {-1, -1}; // start pipe
 
     sigemptyset(&mask);
     sigaddset(&mask, SIGCHLD);
 
     if (sigprocmask(SIG_BLOCK, &mask, &prev) < 0) unix_error("sigprocmask error");
+    if (pipe(pipest) < 0) { perror("pipe"); goto pf_fail; }
 
-    pid = fork();
-    if (pid < 0) { sigprocmask(SIG_SETMASK, &prev, NULL); unix_error("fork error"); }
+    for (int i = 0; i < stagen; ++i) {
+        pipefd[0] = -1;
+        pipefd[1] = -1;
 
-    if (!pid) {
-        sigprocmask(SIG_SETMASK, &prev, NULL);
-        if (setpgid(0, 0) < 0)  unix_error("setpgid error");
+        if (i < stagen - 1) 
+            if (pipe(pipefd) < 0) { perror("pipe"); goto pf_fail; }
 
-        if (input_file) {
-            int fd = open(input_file, O_RDONLY);
-            if (fd < 0) { dprintf(STDERR_FILENO, "%s: %s\n", input_file, strerror(errno)); _exit(1); }
-            if (dup2(fd, STDIN_FILENO) < 0) { perror("dup2"); _exit(1); }
-            close(fd);
-        }
-        if (output_file) {
-            int flags = O_WRONLY | O_CREAT;
-
-            if (append) flags |= O_APPEND;
-            else flags |= O_TRUNC;
-
-            int fd = open(output_file, flags, 0644);
-            if (fd < 0) { dprintf(STDERR_FILENO, "%s: %s\n", output_file, strerror(errno)); _exit(1); }
-            if (dup2(fd, STDOUT_FILENO) < 0) { perror("dup2"); _exit(1); }
-            close(fd);
-        }
-
-        if (!argv[0]) return;
-
-        execve(argv[0], argv, environ);
-        unix_error("execve error");
-
-    }
-    if (pid) {
-        if (!addjob(jobs, pid, bg ? BG : FG, cmdline)) {
-            kill(-pid, SIGKILL);
+        pid_t pid = fork();
+        if (pid < 0) { perror("fork"); goto pf_fail; }
+        if (!pid) {
             sigprocmask(SIG_SETMASK, &prev, NULL);
-            return;
+            if (!pgid) pgid = getpid();
+
+            if (setpgid(0, pgid) < 0) { perror("setpgid"); _exit(1); }
+
+            close(pipest[1]);
+            char d;
+            while (read(pipest[0], &d, 1) < 0) { 
+                if (errno == EINTR) continue;
+                perror("read");
+                _exit(1);
+            }
+            close(pipest[0]);
+
+            if (prev_read != -1) 
+                if (dup2(prev_read, STDIN_FILENO) < 0) { perror("dup2"); _exit(1); }
+            if (i < stagen - 1) 
+                if (dup2(pipefd[1], STDOUT_FILENO) < 0) { perror("dup2"); _exit(1); }
+            if (prev_read != -1) close(prev_read);
+            if (i < stagen - 1) { close(pipefd[0]); close(pipefd[1]); }
+
+            struct stage_t *s = &stages[i];
+
+            if (s->input_file) { // input
+                int fd = open(s->input_file, O_RDONLY);
+
+                if (fd < 0) { dprintf(STDERR_FILENO, "%s: %s\n", s->input_file, strerror(errno)); _exit(1); }
+                if (dup2(fd, STDIN_FILENO) < 0) { perror("dup2"); _exit(1); }
+
+                close(fd);
+            }
+
+            
+            if (s->output_file) { // output
+                int flags = O_WRONLY | O_CREAT;
+                flags |= s->append ? O_APPEND : O_TRUNC;
+
+                int fd = open(s->output_file, flags, 0644);
+
+                if (fd < 0) { dprintf(STDERR_FILENO, "%s: %s\n", s->output_file, strerror(errno)); _exit(1); }
+
+                if (dup2(fd,STDOUT_FILENO) < 0) { perror("dup2"); _exit(1); }
+
+                close(fd);
+            }
+
+            execve(s->argv[0], s->argv, environ);
+
+            dprintf(STDERR_FILENO, "%s: Command not found\n",s->argv[0]);
+            _exit(1);
         }
+        if (pid) {
+            if (!pgid) pgid = pid;
+            if (!addprocess(pid, pgid)) {
+                fprintf(stderr, "Too many processes\n");
 
-        if (bg) printf("[%d] (%d) %s", pid2jid(pid), pid, cmdline);
+                kill(pid, SIGKILL);
 
-        sigprocmask(SIG_SETMASK, &prev, NULL);
+                while (waitpid(pid, NULL, 0) < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno != ECHILD) perror("waitpid");
+                    break;
+                }
+                goto pf_fail;
+            }
+            if (setpgid(pid, pgid) < 0) {
+                int olderr = errno;
+                if (getpgid(pid) != pgid) { errno = olderr; perror("setpgid"); goto pf_fail; }
+            }
 
-        if (!bg) waitfg(pid);
+        }
+        if (prev_read != -1) { close(prev_read); prev_read = -1; }
+
+        if (i < stagen - 1) { close(pipefd[1]); prev_read = pipefd[0]; pipefd[0] = pipefd[1] = -1;}
+
+        else prev_read = -1;
     }
+
+    if (!addjob(jobs, pgid, bg ? BG : FG, cmdline)) goto pf_fail;
+
+    close(pipest[0]);
+    pipest[0] = -1;
+    close(pipest[1]);
+    pipest[1] = -1;
+
+    if (bg) printf("[%d] (%d) %s", pid2jid(pgid), pgid, cmdline);
+
+    sigprocmask(SIG_SETMASK, &prev, NULL);
+
+    if (!bg) waitfg(pgid);
+
+    return;
+
+pf_fail:
+    if (pipest[0] != -1) close(pipest[0]);
+    if (pipest[1] != -1) close(pipest[1]);
+
+    if (prev_read != -1) close(prev_read);
+
+    if (pipefd[0] != -1) close(pipefd[0]);
+    if (pipefd[1] != -1) close(pipefd[1]);
+
+    if (pgid > 0) kill(-pgid, SIGKILL);
+
+    for (int i = 0; i < MAXPROCS; ++i) if (processes[i].active && processes[i].pgid == pgid) kill(processes[i].pid, SIGKILL);
+
+    for (int i = 0; i < MAXPROCS; ++i) {
+        if (processes[i].active && processes[i].pgid == pgid) {
+            pid_t child = processes[i].pid;
+
+            while (waitpid(child, NULL, 0) < 0) {
+                if (errno == EINTR) continue;
+                if (errno != ECHILD) perror("waitpid");
+                break;
+            }
+
+            processes[i].active = 0;
+            processes[i].stopped = 0;
+        }
+    }
+
+    sigprocmask(SIG_SETMASK, &prev, NULL);
+    return;
 
 }
 
@@ -301,6 +407,7 @@ int parseline(const char *cmdline, char **argv)
     }
 
     while (delim) {
+        if (argc>=MAXARGS-1) {printf("Too many arguments\n");argv[0]=NULL;return -1;}
 	argv[argc++] = buf;
 	*delim = '\0';
 	buf = delim + 1;
@@ -367,26 +474,17 @@ void do_bgfg(char **argv)
 
     if (arg[0] == '%') {
         id = strtol(arg + 1, &endptr, 10); 
-        if (arg[1] == '\0' || *endptr != '\0' || id <=0 || id >= MAXJID) goto bgfg_err; /*{ 
-            printf("%s: argument must be a PID or %%jobid\n", argv[0]);
-            return;
-        }
-        */
+        if (arg[1] == '\0' || *endptr != '\0' || id <=0 || id >= MAXJID) goto bgfg_err;
+
         job = getjobjid(jobs, (int)id);
     } 
     else if (isdigit((unsigned char)arg[0])) {
         id = strtol(arg, &endptr, 10); 
         if (*endptr != '\0' || id <= 0 || id > INT_MAX) goto bgfg_err;
-            /*
-        if (*endptr != '\0' || id <= 0 || id > INT_MAX) {
-            printf("%s: argument must be a PID or %%jobid\n", argv[0]);
-            return;
-        }
-        */
+
         job = getjobpid(jobs, (pid_t)id);
     }
     else goto bgfg_err;
-    //else { printf("%s: argument must be a PID or %%jobid\n", argv[0]); return; }
 
     if (!job) {
         if (arg[0] == '%')
@@ -402,28 +500,25 @@ void do_bgfg(char **argv)
     jid = job->jid;
     oldstate = job->state;
 
-    if (!strcmp(argv[0], "bg")) {
-        job->state = BG; 
-        if (kill(-pid, SIGCONT) < 0) goto bgfg_statefail;
-        
-        printf("[%d] (%d) %s", jid, pid, job->cmdline);
+    int is_bg = !strcmp(argv[0], "bg");
+    job-> state = is_bg ? BG : FG;
+    if (kill(-pid, SIGCONT) < 0) {
+        job->state = oldstate;
+        perror("kill");
         sigprocmask(SIG_SETMASK, &prev, NULL);
-    } else {
-        job->state = FG;
-        if (kill(-pid, SIGCONT) < 0) goto bgfg_statefail;
-
-        sigprocmask(SIG_SETMASK, &prev, NULL);
-        waitfg(pid);
+        return;
     }
+        
+    for (int i = 0; i < MAXPROCS; ++i) 
+        if (processes[i].active && processes[i].pgid == pid) processes[i].stopped = 0;
 
-    return;
-
-bgfg_statefail:
-    job->state = oldstate;
-    perror("kill");
+    if (is_bg) printf("[%d] (%d) %s", jid, pid, job->cmdline);
+    
     sigprocmask(SIG_SETMASK, &prev, NULL);
-    return;
 
+    if (!is_bg) waitfg(pid);
+
+    return;
 bgfg_err:
     printf("%s: argument must be a PID or %%jobid\n", argv[0]);
     sigprocmask(SIG_SETMASK, &prev, NULL);
@@ -471,20 +566,44 @@ void sigchld_handler(int sig)
 
     sigfillset(&mask);
 
-    while ((pid = waitpid(-1, &status, WNOHANG | WUNTRACED)) > 0) {
-        sigprocmask(SIG_BLOCK, &mask, &prev);
-        struct job_t *job = getjobpid(jobs, pid);
-        if (job) {
-            if (WIFEXITED(status)) deletejob(jobs, pid);
-            else if (WIFSIGNALED(status)) { 
-                printf("Job [%d] (%d) terminated by signal %d\n", job->jid, pid, WTERMSIG(status));
-                deletejob(jobs, pid);
-            }
-            else if (WIFSTOPPED(status)) {
-                job->state = ST;
-                printf("Job [%d] (%d) stopped by signal %d\n", job->jid, pid, WSTOPSIG(status));
-            }
+    while (1) {
+        pid = waitpid(-1, &status, WNOHANG | WUNTRACED | WCONTINUED);
+        
+        if (!pid) break;
+
+        if (pid < 0) { 
+            if (errno == EINTR) 
+                continue; 
+            break; 
         }
+
+        sigprocmask(SIG_BLOCK, &mask, &prev);
+
+        struct process_t *proc = getprocess(pid);
+        if (!proc) { sigprocmask(SIG_SETMASK, &prev, NULL); continue; }
+
+        pid_t pgid = proc->pgid;
+        struct job_t *job = getjobpid(jobs, pgid);
+
+        if (WIFEXITED(status)) proc->active = 0;
+
+        else if (WIFSIGNALED(status)) {
+            proc->active = 0; 
+            if (job && !job->term_sig) job->term_sig = WTERMSIG(status);
+        } else if (WIFSTOPPED(status)) {
+            proc->stopped = 1; 
+            if (job && job->state != ST && all_stopped(pgid)) {
+                job->state = ST; 
+                signal_job_message(job->jid, pgid, "stopped by signal ", WSTOPSIG(status));
+            }
+        } else if (WIFCONTINUED(status)) proc->stopped = 0;
+
+        if (job && !count_active(pgid)) {
+            if (job->term_sig) signal_job_message(job->jid, pgid, "terminated by signal ", job->term_sig); 
+
+            deletejob(jobs, pgid);
+        }
+
         sigprocmask(SIG_SETMASK, &prev, NULL);
     }
     errno = olderrno;
@@ -532,6 +651,7 @@ void clearjob(struct job_t *job) {
     job->jid = 0;
     job->state = UNDEF;
     job->cmdline[0] = '\0';
+    job->term_sig = 0;
 }
 
 /* initjobs - Initialize the job list */
@@ -733,9 +853,135 @@ handler_t *Signal(int signum, handler_t *handler)
  */
 void sigquit_handler(int sig) 
 {
-    printf("Terminating after receipt of SIGQUIT signal\n");
-    exit(1);
+    static const char msg[] = "Terminating after receipt of SIGQUIT signal\n";
+
+    (void)!write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+    _exit(1);
 }
 
+// check if passed string is a pipe or redirection operator
+int is_op(const char *s) {
+    return !strcmp(s, "|") || !strcmp(s, "<") || !strcmp(s, ">") || !strcmp(s, ">>");
+}
 
+// parse the stages, facilitates file piping
+int parse_stages(char **tokens, struct stage_t *stages) {
+    int stage = 0;
+    int argc = 0;
 
+    memset(stages, 0, sizeof(struct stage_t)*MAXARGS);
+    for (int i = 0; tokens[i]; ++i) {
+        char *token = tokens[i];
+        if (!strcmp(token, "|")) {
+            if (!argc) { printf("Invalid pipeline\n"); return -1; }
+            stages[stage].argv[argc] = NULL;
+
+            stage++;
+            argc = 0;
+
+            if (stage >= MAXARGS) { printf("Invalid pipeline\n"); return -1; }
+
+        } else if (!strcmp(token, "<")) {
+            if (!tokens[i + 1] || is_op(tokens[i + 1])) { printf("Missing input filename\n"); return -1; }
+
+            stages[stage].input_file = tokens[++i];
+        } else if (!(strcmp(token, ">") && strcmp(token, ">>"))) {
+            int append = !strcmp(token, ">>");
+            if (!tokens[i + 1] || is_op(tokens[i + 1])) { printf("Missing output filename\n"); return -1; }
+
+            stages[stage].output_file = tokens[++i];
+            stages[stage].append = append;
+        } else {
+            if (argc >= MAXARGS - 1) { printf("Too many arguments\n"); return -1; }
+
+            stages[stage].argv[argc++] = token;
+        }
+    }
+    if (!argc) { printf("Invalid pipeline\n"); return -1; }
+
+    stages[stage].argv[argc] = NULL;
+
+    return stage + 1;
+}
+
+struct process_t *getprocess(pid_t pid) {
+    for (int i = 0; i < MAXPROCS; ++i) if (processes[i].active && processes[i].pid == pid) return &processes[i];
+    return NULL;
+}
+
+int addprocess(pid_t pid, pid_t pgid) {
+    for (int i = 0; i < MAXPROCS; ++i) {
+        if (!processes[i].active) {
+            processes[i].pid = pid;
+            processes[i].pgid = pgid;
+            processes[i].active = 1;
+            processes[i].stopped = 0;
+            return 1;
+        }
+    }
+    return 0;
+} 
+int count_active(pid_t pgid) {
+    int count = 0;
+
+    for (int i = 0; i < MAXPROCS; i++) {
+        if (processes[i].active &&
+            processes[i].pgid == pgid) {
+            count++;
+        }
+    }
+
+    return count;
+}
+int all_stopped(pid_t pgid) { 
+    int found = 0;
+    for (int i = 0; i < MAXPROCS; ++i) {
+        if (processes[i].active && processes[i].pgid == pgid) { 
+            found = 1; 
+            if(!processes[i].stopped) return 0;
+        }
+    }
+    return found;
+}
+
+// for prints in handlers
+static size_t append_int(char *buf, size_t pos, int value) {
+    char digits[32];
+    size_t n = 0;
+    unsigned int v = (unsigned int)value;
+
+    do {
+        digits[n++] = '0' + (v % 10);
+        v /= 10;
+    } while (v);
+
+    while (n > 0)
+        buf[pos++] = digits[--n];
+
+    return pos;
+}
+static void signal_job_message(int jid, pid_t pgid, const char *description, int sig) {
+    char buf[128];
+    size_t pos = 0;
+
+    const char *p = "Job [";
+    while (*p) buf[pos++] = *p++;
+    pos = append_int(buf, pos, jid);
+
+    p = "] (";
+    while (*p) buf[pos++] = *p++;
+    pos = append_int(buf, pos, (int)pgid);
+
+    p = ") ";
+    while (*p) buf[pos++] = *p++;
+
+    p = description;
+    while (*p) buf[pos++] = *p++;
+
+    pos = append_int(buf, pos, sig);
+
+    buf[pos++] = '\n';
+
+    // ! void cast to make compiler shut up
+    (void)!write(STDOUT_FILENO, buf, pos);
+}
