@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <getopt.h>
+#include <limits.h>
 
 /* Misc manifest constants */
 #define MAXLINE    1024   /* max line size */
@@ -180,7 +181,93 @@ int main(int argc, char **argv)
 */
 void eval(char *cmdline) 
 {
-    return;
+    char *argv[MAXARGS];
+    int bg;
+    pid_t pid;
+
+    sigset_t mask, prev;
+
+    char *input_file = NULL;
+    char *output_file = NULL;
+
+    int append = 0;
+    int argc = 0;
+    int write_idx = 0;
+
+    bg = parseline(cmdline, argv);
+
+    if (!argv[0]) return;
+
+    while (argv[argc]) argc++;
+
+    for (int i = 0; i < argc; ++i) {
+        if (!strcmp(argv[i], "<")) {
+            if (i + 1 >= argc) { printf("Missing Input Filename\n"); return; }
+
+            input_file = argv[++i];
+        } else if (!(strcmp(argv[i], ">") && strcmp(argv[i], ">>"))) {
+            append = !strcmp(argv[i], ">>");
+
+            if (i + 1 >= argc) { printf("Missing Output Filename\n"); return; }
+            output_file = argv[++i];
+
+        } else { argv[write_idx++] = argv[i]; }
+    }
+
+    argv[write_idx] = NULL;
+
+    if (builtin_cmd(argv)) return;
+
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+
+    if (sigprocmask(SIG_BLOCK, &mask, &prev) < 0) unix_error("sigprocmask error");
+
+    pid = fork();
+    if (pid < 0) { sigprocmask(SIG_SETMASK, &prev, NULL); unix_error("fork error"); }
+
+    if (!pid) {
+        sigprocmask(SIG_SETMASK, &prev, NULL);
+        if (setpgid(0, 0) < 0)  unix_error("setpgid error");
+
+        if (input_file) {
+            int fd = open(input_file, O_RDONLY);
+            if (fd < 0) { dprintf(STDERR_FILENO, "%s: %s\n", input_file, strerror(errno)); _exit(1); }
+            if (dup2(fd, STDIN_FILENO) < 0) { perror("dup2"); _exit(1); }
+            close(fd);
+        }
+        if (output_file) {
+            int flags = O_WRONLY | O_CREAT;
+
+            if (append) flags |= O_APPEND;
+            else flags |= O_TRUNC;
+
+            int fd = open(output_file, flags, 0644);
+            if (fd < 0) { dprintf(STDERR_FILENO, "%s: %s\n", output_file, strerror(errno)); _exit(1); }
+            if (dup2(fd, STDOUT_FILENO) < 0) { perror("dup2"); _exit(1); }
+            close(fd);
+        }
+
+        if (!argv[0]) return;
+
+        execve(argv[0], argv, environ);
+        unix_error("execve error");
+
+    }
+    if (pid) {
+        if (!addjob(jobs, pid, bg ? BG : FG, cmdline)) {
+            kill(-pid, SIGKILL);
+            sigprocmask(SIG_SETMASK, &prev, NULL);
+            return;
+        }
+
+        if (bg) printf("[%d] (%d) %s", pid2jid(pid), pid, cmdline);
+
+        sigprocmask(SIG_SETMASK, &prev, NULL);
+
+        if (!bg) waitfg(pid);
+    }
+
 }
 
 /* 
@@ -246,6 +333,14 @@ int parseline(const char *cmdline, char **argv)
  */
 int builtin_cmd(char **argv) 
 {
+    if (!argv[0]) return 1;
+    if (!strcmp(argv[0], "quit")) exit(0);
+    if (!strcmp(argv[0], "jobs")) { listjobs(jobs); return 1; }
+    if (!(strcmp(argv[0], "bg") && strcmp(argv[0], "fg"))) { 
+        do_bgfg(argv);
+        return 1;
+    }
+
     return 0;     /* not a builtin command */
 }
 
@@ -254,7 +349,86 @@ int builtin_cmd(char **argv)
  */
 void do_bgfg(char **argv) 
 {
+    struct job_t *job = NULL;
+    char *arg = argv[1];
+    char *endptr;
+    long id;
+
+    sigset_t mask, prev;
+    pid_t pid;
+    int jid;
+    int oldstate;
+
+    if (!arg) { printf("%s command requires PID or %%jobid argument\n", argv[0]); return; }
+
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &mask, &prev);
+
+    if (arg[0] == '%') {
+        id = strtol(arg + 1, &endptr, 10); 
+        if (arg[1] == '\0' || *endptr != '\0' || id <=0 || id >= MAXJID) goto bgfg_err; /*{ 
+            printf("%s: argument must be a PID or %%jobid\n", argv[0]);
+            return;
+        }
+        */
+        job = getjobjid(jobs, (int)id);
+    } 
+    else if (isdigit((unsigned char)arg[0])) {
+        id = strtol(arg, &endptr, 10); 
+        if (*endptr != '\0' || id <= 0 || id > INT_MAX) goto bgfg_err;
+            /*
+        if (*endptr != '\0' || id <= 0 || id > INT_MAX) {
+            printf("%s: argument must be a PID or %%jobid\n", argv[0]);
+            return;
+        }
+        */
+        job = getjobpid(jobs, (pid_t)id);
+    }
+    else goto bgfg_err;
+    //else { printf("%s: argument must be a PID or %%jobid\n", argv[0]); return; }
+
+    if (!job) {
+        if (arg[0] == '%')
+            printf("%s: No such job\n", arg);
+        else
+            printf("(%ld): No such process\n", id);
+
+        sigprocmask(SIG_SETMASK, &prev, NULL);
+        return;
+    }
+
+    pid = job->pid;
+    jid = job->jid;
+    oldstate = job->state;
+
+    if (!strcmp(argv[0], "bg")) {
+        job->state = BG; 
+        if (kill(-pid, SIGCONT) < 0) goto bgfg_statefail;
+        
+        printf("[%d] (%d) %s", jid, pid, job->cmdline);
+        sigprocmask(SIG_SETMASK, &prev, NULL);
+    } else {
+        job->state = FG;
+        if (kill(-pid, SIGCONT) < 0) goto bgfg_statefail;
+
+        sigprocmask(SIG_SETMASK, &prev, NULL);
+        waitfg(pid);
+    }
+
     return;
+
+bgfg_statefail:
+    job->state = oldstate;
+    perror("kill");
+    sigprocmask(SIG_SETMASK, &prev, NULL);
+    return;
+
+bgfg_err:
+    printf("%s: argument must be a PID or %%jobid\n", argv[0]);
+    sigprocmask(SIG_SETMASK, &prev, NULL);
+    return;
+
 }
 
 /* 
@@ -262,6 +436,17 @@ void do_bgfg(char **argv)
  */
 void waitfg(pid_t pid)
 {
+    sigset_t mask, prev;
+
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+
+    sigprocmask(SIG_BLOCK, &mask, &prev);
+
+    while (fgpid(jobs) == pid) sigsuspend(&prev);
+
+    sigprocmask(SIG_SETMASK, &prev, NULL);
+
     return;
 }
 
@@ -278,7 +463,31 @@ void waitfg(pid_t pid)
  */
 void sigchld_handler(int sig) 
 {
-    return;
+    int olderrno = errno;
+    int status;
+    pid_t pid;
+
+    sigset_t mask, prev;
+
+    sigfillset(&mask);
+
+    while ((pid = waitpid(-1, &status, WNOHANG | WUNTRACED)) > 0) {
+        sigprocmask(SIG_BLOCK, &mask, &prev);
+        struct job_t *job = getjobpid(jobs, pid);
+        if (job) {
+            if (WIFEXITED(status)) deletejob(jobs, pid);
+            else if (WIFSIGNALED(status)) { 
+                printf("Job [%d] (%d) terminated by signal %d\n", job->jid, pid, WTERMSIG(status));
+                deletejob(jobs, pid);
+            }
+            else if (WIFSTOPPED(status)) {
+                job->state = ST;
+                printf("Job [%d] (%d) stopped by signal %d\n", job->jid, pid, WSTOPSIG(status));
+            }
+        }
+        sigprocmask(SIG_SETMASK, &prev, NULL);
+    }
+    errno = olderrno;
 }
 
 /* 
@@ -288,7 +497,12 @@ void sigchld_handler(int sig)
  */
 void sigint_handler(int sig) 
 {
-    return;
+    int olderrno = errno;
+    pid_t pid = fgpid(jobs);
+
+    if (pid > 0) kill(-pid, SIGINT);
+
+    errno = olderrno;
 }
 
 /*
@@ -298,7 +512,10 @@ void sigint_handler(int sig)
  */
 void sigtstp_handler(int sig) 
 {
-    return;
+    int olderrno = errno;
+    pid_t pid = fgpid(jobs);
+    if (pid > 0) kill(-pid, SIGTSTP);
+    errno = olderrno;
 }
 
 /*********************
